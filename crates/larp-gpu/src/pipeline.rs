@@ -561,7 +561,11 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // Avoid a locked read-modify-write on every repeated bind. The flag
+    // only gates first-bind tracing and never resets for this object.
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();
@@ -951,6 +955,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::blocked_ms;
 mod manifest;
 pub(crate) mod samplers;
 

@@ -463,12 +463,36 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
+// Optional, bounded hints from another run. Never modify the persistent
+// drawn list; only keys in the current pipeline catalogue can match.
+fn add_hitch_keys(drawn: &mut std::collections::HashSet<String>, bytes: &[u8]) -> usize {
+    let before = drawn.len();
+    for line in bytes.split(|&b| b == b'\n').take(256) {
+        let key = line.strip_suffix(b"\r").unwrap_or(line);
+        if key.len() == 32 && key.iter().all(u8::is_ascii_hexdigit) {
+            drawn.insert(String::from_utf8_lossy(key).to_ascii_lowercase());
+        }
+    }
+    drawn.len() - before
+}
+
 fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+            let mut drawn = super::created::drawn();
+            if let Some(path) = std::env::var_os("LARP_HITCH_KEYS") {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                match std::fs::File::open(path).and_then(|f| f.take(16385).read_to_end(&mut bytes)) {
+                    Ok(n) if n <= 16384 => {
+                        let added = add_hitch_keys(&mut drawn, &bytes);
+                        tracing::info!(added, "pipelines: extra hitch keys before catalogue matching");
+                    }
+                    _ => tracing::warn!("pipelines: hitch keys unreadable or larger than 16 KiB"),
+                }
+            }
             tracing::info!(
                 count = drawn.len(),
                 "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
@@ -837,7 +861,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
 /// [`BLOCKED_US`] in ms, for the log.
-fn blocked_ms() -> f64 {
+pub(crate) fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 

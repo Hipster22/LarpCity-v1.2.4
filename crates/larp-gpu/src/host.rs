@@ -5874,14 +5874,15 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // Vec passes the later element first; keep the union in the earlier one.
+    ranges.dedup_by(|next, prev| {
+        if next.0 <= prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    *ranges = out;
+    });
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -5891,14 +5892,15 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    // Vec passes the later element first; keep the union in the earlier one.
+    ranges.dedup_by(|next, prev| {
+        if next.0 == prev.0 && next.1 <= prev.2 {
+            prev.2 = prev.2.max(next.2);
+            true
+        } else {
+            false
         }
-    }
-    *ranges = out;
+    });
 }
 
 /// Whether anything is in the air.
@@ -8211,7 +8213,7 @@ impl Host {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
-        let declared: Vec<Declared> = back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        let declared: Vec<&Declared> = back.iter().filter(|(s, _)| s.carded()).collect();
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -8431,18 +8433,13 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
+        // Borrow the submission and reuse one scratch buffer across its copies.
+        let mut spans = Vec::new();
+        for (shadow, ranges) in declared {
+            spans.clone_from(ranges);
+            join_ranges(&mut spans, std::iter::empty());
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            for (from, to) in spans {
+            for &(from, to) in &spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -13627,6 +13624,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    last_pso_ms: f64,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -13644,6 +13642,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            last_pso_ms: crate::pipeline::blocked_ms(),
             caption: None,
             plots: Plots::new(),
         }
@@ -13657,6 +13656,8 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        let pso_ms = crate::pipeline::blocked_ms();
+        let delta = pso_ms - std::mem::replace(&mut self.last_pso_ms, pso_ms);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -13676,6 +13677,13 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
+            );
+            // Thread wait totals may overlap; these are not GPU or wall times.
+            tracing::info!(
+                "frame budget: over_66ms7={} over_80ms={} pso_thread_ms={:.3}",
+                times.len() - times.partition_point(|&us| us <= 66_666),
+                times.len() - times.partition_point(|&us| us <= 80_000),
+                delta,
             );
         }
         times.clear();
