@@ -329,6 +329,58 @@ fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
     true
 }
 
+mod lc30_submit {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    const N: usize = 17;
+    #[derive(Default)]
+    struct Totals { ns: [u64; N], calls: u64, peak: u64, slow: [u64; N] }
+    static TOTAL: Mutex<Totals> = Mutex::new(Totals {ns:[0;N], calls:0, peak:0, slow:[0;N]});
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_LC30_PHASES").is_some_and(|v| v == "1"))
+    }
+    pub(super) struct Clock { last: Option<Instant>, phase: usize, ns: [u64;N] }
+    impl Clock {
+        pub(super) fn start() -> Self {
+            Self {last:enabled().then(Instant::now), phase:0, ns:[0;N]}
+        }
+        pub(super) fn mark(&mut self, next:usize) {
+            if let Some(last) = self.last {
+                let now = Instant::now();
+                self.ns[self.phase] += now.duration_since(last).as_nanos() as u64;
+                self.last=Some(now);
+                self.phase=next;
+            }
+        }
+    }
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            if self.last.is_none() { return; }
+            self.mark(0);
+            let elapsed:u64=self.ns.iter().sum();
+            let mut t=TOTAL.lock().unwrap_or_else(|e|e.into_inner());
+            t.calls+=1;
+            for (a,b) in t.ns.iter_mut().zip(self.ns) { *a+=b; }
+            if elapsed>t.peak { t.peak=elapsed; t.slow=self.ns; }
+        }
+    }
+    pub(super) fn report(frames:f64) {
+        if !enabled() {return;}
+        let t=std::mem::take(&mut *TOTAL.lock().unwrap_or_else(|e|e.into_inner()));
+        tracing::info!("LC30 S4 frames={} calls={} sum_ns={:?} slow_ns={:?}",frames,t.calls,t.ns,t.slow);
+    }
+}
+
+fn lc30_offset_sort() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_LC30_SORT").is_some_and(|v| v == "1");
+        tracing::info!(enabled, "LC30: single destination offset sort");
+        enabled
+    })
+}
+
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
@@ -372,7 +424,15 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
         // buffer are contiguous connected components.
-        items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        // Heap uploads often all target one resource. Prove the full batch
+        // has the same destination before dropping it from the sort key.
+        // Ties are resolved by original index in the existing cluster pass.
+        let single = n >= 64 && lc30_offset_sort() && items.iter().all(|item| item.0 == items[0].0);
+        if single {
+            items.sort_unstable_by_key(|item| item.1);
+        } else {
+            items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        }
 
         // 0 = dropped (covered by later copies), 1 = kept & disjoint, 2 = kept & clustered.
         state.clear();
@@ -9952,9 +10012,11 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let mut lc30_clock = lc30_submit::Clock::start();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        lc30_clock.mark(1);
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -9966,6 +10028,7 @@ impl Host {
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
+        lc30_clock.mark(2);
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -9982,6 +10045,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        lc30_clock.mark(3);
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
@@ -10000,6 +10064,7 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        lc30_clock.mark(4);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -10058,6 +10123,7 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        lc30_clock.mark(5);
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -10146,6 +10212,7 @@ impl Host {
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
+            lc30_clock.mark(6);
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
@@ -10173,6 +10240,7 @@ impl Host {
                 }
             }
             list.run_deferred(&mut batch);
+            lc30_clock.mark(7);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -10220,11 +10288,13 @@ impl Host {
                 lists.push(Some(behind));
             }
         }
+        lc30_clock.mark(8);
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
+        lc30_clock.mark(9);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -10251,11 +10321,13 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
+            lc30_clock.mark(10);
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
+        lc30_clock.mark(11);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
@@ -10293,6 +10365,7 @@ impl Host {
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
+        lc30_clock.mark(12);
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
@@ -10315,6 +10388,7 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        lc30_clock.mark(13);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -10365,6 +10439,7 @@ impl Host {
             None
         };
         if late {
+            lc30_clock.mark(14);
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -10384,6 +10459,7 @@ impl Host {
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
+            lc30_clock.mark(15);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -10453,6 +10529,7 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
+        lc30_clock.mark(16);
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -13659,6 +13736,11 @@ impl Meter {
         let pso_ms = crate::pipeline::blocked_ms();
         let delta = pso_ms - std::mem::replace(&mut self.last_pso_ms, pso_ms);
         if times.len() >= 2 {
+            // Keep the original order for offline low FPS and pacing analysis.
+            // One optional line per reporting window, not a file write per frame.
+            if std::env::var_os("LARP_FRAME_SAMPLES").is_some_and(|v| v == "1") {
+                tracing::info!("lc30 intervals_us={:?}", times);
+            }
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
             steps.sort_unstable();
@@ -13890,6 +13972,7 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            lc30_submit::report(line_frames);
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
