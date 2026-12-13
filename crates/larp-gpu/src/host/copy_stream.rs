@@ -58,6 +58,36 @@ impl Runs {
     }
 }
 
+// A scratch sort never touches the original run until all checks pass.
+fn lc6_try(run: &mut [usize], info: &impl Fn(usize) -> Info) -> bool {
+    let first = info(run[0]);
+    thread_local! {
+        static KEYS: std::cell::RefCell<Vec<(u64, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    KEYS.with(|cell| {
+        let mut keys = cell.borrow_mut();
+        keys.clear();
+        for &i in run.iter() {
+            let c = info(i);
+            if (c.0,c.1) != (first.0,first.1) { return false; }
+            keys.push((c.2,i));
+        }
+        keys.sort_unstable_by_key(|x| x.0);
+        if keys.windows(2).any(|p| p[0].0 == p[1].0) { return false; }
+        for (i,k) in run.iter_mut().zip(keys.iter()) { *i = k.1; }
+        true
+    })
+}
+
+fn lc6_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LC6_EMIT").is_some_and(|v|v=="1"))
+}
+static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) fn lc6_stats() -> (bool,u64) {
+    (lc6_enabled(),HITS.swap(0,std::sync::atomic::Ordering::Relaxed))
+}
+
 fn emit(
     run: &mut [usize],
     info: impl Fn(usize) -> Info,
@@ -65,10 +95,14 @@ fn emit(
     copy: impl FnMut(usize, u64),
 ) {
     if batch && run.len() > 2 {
-        run.sort_unstable_by_key(|&i| {
-            let c = info(i);
-            (c.0, c.1, c.2)
-        });
+        if (128..=65536).contains(&run.len()) && lc6_enabled() && lc6_try(run, &info) {
+            HITS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        } else {
+            run.sort_unstable_by_key(|&i| {
+                let c = info(i);
+                (c.0, c.1, c.2)
+            });
+        }
     }
     send(run.iter().copied(), info, batch, copy);
 }

@@ -365,10 +365,33 @@ mod lc30_submit {
             if elapsed>t.peak { t.peak=elapsed; t.slow=self.ns; }
         }
     }
+    const S: usize = 16;
+    static SUB: Mutex<[u64; S]> = Mutex::new([0; S]);
+    static COUNT: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    pub(crate) fn on() -> bool { enabled() }
+    /// An inclusive span inside a submission: nested spans overlap, so their
+    /// sums are not to be added together.
+    pub(super) struct Sub(Option<Instant>, usize);
+    impl Drop for Sub {
+        fn drop(&mut self) {
+            if let Some(began) = self.0 {
+                let ns = began.elapsed().as_nanos() as u64;
+                SUB.lock().unwrap_or_else(|e| e.into_inner())[self.1] += ns;
+            }
+        }
+    }
+    pub(super) fn sub(kind: usize) -> Sub { Sub(enabled().then(Instant::now), kind) }
+    pub(super) fn counted(kind: usize, n: u64) {
+        if n == 0 || !enabled() { return; }
+        COUNT.lock().unwrap_or_else(|e| e.into_inner())[kind] += n;
+    }
     pub(super) fn report(frames:f64) {
         if !enabled() {return;}
         let t=std::mem::take(&mut *TOTAL.lock().unwrap_or_else(|e|e.into_inner()));
-        tracing::info!("LC30 S4 frames={} calls={} sum_ns={:?} slow_ns={:?}",frames,t.calls,t.ns,t.slow);
+        let subs=std::mem::take(&mut *SUB.lock().unwrap_or_else(|e|e.into_inner()));
+        let count=std::mem::take(&mut *COUNT.lock().unwrap_or_else(|e|e.into_inner()));
+        let (fast,hits)=super::copy_stream::lc6_stats();
+        tracing::info!("LC30 S6 frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={}",frames,t.calls,t.ns,t.slow,subs,count,fast,hits);
     }
 }
 
@@ -719,7 +742,7 @@ pub(crate) fn copy_line(frames: f64) {
     // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
-            if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+            if crate::cardzones::times() || lc30_submit::on() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
         };
     }
     copy_say!(
@@ -7247,19 +7270,25 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::owned_sends(number)
-        } else {
-            Vec::new()
+        let pieces = { let _lc30_pieces = lc30_submit::sub(0); crate::pieces::take() };
+        let owned_all = {
+            let _lc30_owned = lc30_submit::sub(1);
+            if crate::shadow::owned_sends_waiting() {
+                crate::shadow::owned_sends(number)
+            } else {
+                Vec::new()
+            }
         };
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
-        } else {
-            None
+        let heap = {
+            let _lc30_heap = lc30_submit::sub(2);
+            if crate::heapfeed::queued() {
+                crate::heapfeed::take_for_send(number)
+            } else {
+                None
+            }
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
@@ -7268,6 +7297,8 @@ impl Host {
                 self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            {
+            let _lc30_refs = lc30_submit::sub(3);
             for c in &pieces {
                 copies.push(CopyRef {
                     class: c.class,
@@ -7289,6 +7320,7 @@ impl Host {
                 });
             }
             if let Some((ref queued, ref buffer)) = heap {
+                lc30_submit::counted(2, queued.len() as u64);
                 for q in queued {
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
@@ -7300,7 +7332,10 @@ impl Host {
                     });
                 }
             }
+            }
+            let _lc30_send = lc30_submit::sub(4);
             self.copy_send_refs(number, &copies);
+            drop(_lc30_send);
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -7528,12 +7563,16 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = {
+            let _lc30_plan = lc30_submit::sub(5);
+            copy_stream::prepare(copies.len(), info, || copy_runs(copies))
+        };
         let count = runs.len();
         if count == 0 {
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+            let _emit_only=lc30_submit::sub(15);
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
@@ -7545,7 +7584,8 @@ impl Host {
         };
         let mut first_list: Option<Small> = None;
         if opt && count > 1 {
-            let Some((lease, list)) = self.copy_list() else {
+            let lc30_list = { let _lc30_acquire = lc30_submit::sub(6); self.copy_list() };
+            let Some((lease, list)) = lc30_list else {
                 fail(format_args!("no list for the copy queue"));
             };
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
@@ -7561,6 +7601,7 @@ impl Host {
                     Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
                 };
                 let mut local = [0u64; 2 * COPY_CLASSES];
+                let _lc30_emit = lc30_submit::sub(7);
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
                 // stay live until `number` finishes; global COPY_DEST->COPY_DEST
                 // enhanced barrier orders overlapping runs on a COPY queue.
@@ -7581,6 +7622,8 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                lc30_submit::counted(1, local.iter().step_by(2).copied().sum::<u64>());
+                lc30_submit::counted(0, 1);
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -7594,10 +7637,11 @@ impl Host {
             first_list = Some((lease, list));
         }
         for r_idx in 0..count {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
+            let Some((lease, list)) = first_list.take().or_else(|| { let _lc30_acquire = lc30_submit::sub(6); self.copy_list() }) else {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
+            let _lc30_emit = lc30_submit::sub(7);
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
             let sent = unsafe {
@@ -7612,6 +7656,8 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            lc30_submit::counted(1, local.iter().step_by(2).copied().sum::<u64>());
+            lc30_submit::counted(0, 1);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -7720,10 +7766,14 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
-        if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+        { let _lc30_mips = lc30_submit::sub(8); self.mips_send(number); }
+        {
+            let _lc30_drain = lc30_submit::sub(9);
+            if let Some(drained) = crate::texevents::take() {
+                self.texture_drain(number, drained);
+            }
         }
+        let lc30_due = lc30_submit::sub(10);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -7735,6 +7785,8 @@ impl Host {
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
+        drop(lc30_due);
+        let _lc30_linger = lc30_submit::sub(11);
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
@@ -7862,8 +7914,10 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
+        let mip_start=lc30_submit::sub(13);
         crate::mips::submission();
         let ops = crate::mips::take();
+        drop(mip_start);
         if ops.is_empty() {
             return;
         }
@@ -7889,11 +7943,13 @@ impl Host {
                 seen[i].state = state;
             }
         }
+        let mip_list=lc30_submit::sub(14);
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+        drop(mip_list);
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
@@ -10330,6 +10386,7 @@ impl Host {
         lc30_clock.mark(11);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        let lc30_objects = lc30_submit::sub(12);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10365,6 +10422,7 @@ impl Host {
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
+        drop(lc30_objects);
         lc30_clock.mark(12);
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
