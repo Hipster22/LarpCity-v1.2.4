@@ -1,0 +1,128 @@
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -101,9 +101,16 @@
+ pub mod queue;
+ mod queues;
+ pub mod reflex;
++fn lc10_extra() -> bool {
++    static EXTRA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *EXTRA.get_or_init(|| std::env::var("LARP_LC10_EXTRA").as_deref() == Ok("1"))
++}
+ pub(crate) struct Lc9Span(&'static str, std::time::Instant);
+ impl Lc9Span {
+-    pub(crate) fn new(label: &'static str) -> Self { Self(label, std::time::Instant::now()) }
++    #[inline]
++    pub(crate) fn start(label: &'static str) -> Option<Self> {
++        crate::lc10_extra().then(|| Self(label, std::time::Instant::now()))
++    }
+ }
+ impl Drop for Lc9Span {
+     fn drop(&mut self) {
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -395,7 +395,7 @@
+         let subs=std::mem::take(&mut *SUB.lock().unwrap_or_else(|e|e.into_inner()));
+         let count=std::mem::take(&mut *COUNT.lock().unwrap_or_else(|e|e.into_inner()));
+         let (fast,hits)=super::copy_stream::lc6_stats();
+-        tracing::info!("LC30 S9 frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={} index={}",frames,t.calls,t.ns,t.slow,subs,count,fast,hits,indexed());
++        tracing::info!("LC30 S10{} frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={} index={}",if crate::lc10_extra() {"B"} else {"A"},frames,t.calls,t.ns,t.slow,subs,count,fast,hits,indexed());
+     }
+ }
+ 
+@@ -6353,7 +6353,7 @@
+ /// as waiting for the card. The caller may hold the submission lock: the
+ /// thread that lands flights never takes it.
+ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+-    let _lc9 = crate::Lc9Span::new("relay_wait");
++    let _lc9 = crate::Lc9Span::start("relay_wait");
+     let mut line = line();
+     if done(&line) {
+         return;
+@@ -13280,7 +13280,7 @@
+ /// does not end, a fence nothing signals) or not; a removed device found
+ /// after that ends the run ([`wait_long`]).
+ fn wait_card(event: HANDLE, what: &'static str) {
+-    let _lc9 = crate::Lc9Span::new(what);
++    let _lc9 = crate::Lc9Span::start(what);
+     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+     #[cfg(feature = "diagnostics")]
+     {
+@@ -14928,7 +14928,7 @@
+         frame: u64,
+     ) -> Option<bool> {
+         let _zone = larp_tracy::zone!("present: copy and Present");
+-        let _lc9 = crate::Lc9Span::new("host_present");
++        let _lc9 = crate::Lc9Span::start("host_present");
+         let texture = &shown.texture;
+         // SAFETY: a live resource.
+         let desc = unsafe { texture.GetDesc() };
+@@ -15161,7 +15161,7 @@
+                 if streamline {
+                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                 }
+-                let lc9_dxgi = crate::Lc9Span::new("dxgi_present");
++                let lc9_dxgi = crate::Lc9Span::start("dxgi_present");
+                 let lc9_hr = p.swap_chain.Present(0, present_flags());
+                 drop(lc9_dxgi);
+                 presented(lc9_hr);
+--- a/crates/larp-gpu/src/allocators.rs
++++ b/crates/larp-gpu/src/allocators.rs
+@@ -255,7 +255,7 @@
+ /// thread's allocators: the lease it holds until its recording is done
+ /// with. The list's earlier submission need not have finished.
+ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
+-    let _lc9 = crate::Lc9Span::new("allocator_open");
++    let _lc9 = crate::Lc9Span::start("allocator_open");
+     // SAFETY: a closed list of ours, onto an allocator of its type no other
+     // list is recording on.
+     open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -127,7 +127,7 @@
+     token: *mut u64,
+ ) -> HRESULT {
+     larp_tracy::title_thread_name("title: waits for frame events");
+-    let _lc9 = crate::Lc9Span::new("frame_wait");
++    let _lc9 = crate::Lc9Span::start("frame_wait");
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
+     let origin = kind == ORIGIN;
+     let (mut tick, mut wait, interval) = next_tick(kind);
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -384,7 +384,7 @@
+ }
+ 
+ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+-    let _lc9 = crate::Lc9Span::new("drain_held");
++    let _lc9 = crate::Lc9Span::start("drain_held");
+     // Whether a queue is left standing at a memory value: the last pass
+     // over the queues says (it moves nothing).
+     let mut at_value;
+@@ -1173,7 +1173,7 @@
+     _parameters: *const u8,
+ ) -> HRESULT {
+     larp_tracy::title_thread_name("title: presents");
+-    let _lc9 = crate::Lc9Span::new("title_present");
++    let _lc9 = crate::Lc9Span::start("title_present");
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+     #[cfg(feature = "diagnostics")]
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -1063,6 +1063,16 @@
+ extern "system" fn ingame_ticking(state: usize) -> usize {
+     // SAFETY: the function as it was; its caller passes the state alone.
+     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
++    fn lc10_extra() -> bool {
++        static EXTRA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *EXTRA.get_or_init(|| std::env::var("LARP_LC10_EXTRA").as_deref() == Ok("1"))
++    }
++    if !lc10_extra() {
++        larp_hle::reflex::tick_begin();
++        let result = original(state);
++        larp_hle::reflex::tick_end();
++        return result;
++    }
+     std::thread_local! {
+         static LC9_END: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+     }

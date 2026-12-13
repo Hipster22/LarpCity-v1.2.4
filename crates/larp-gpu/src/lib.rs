@@ -101,6 +101,26 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+fn lc10_extra() -> bool {
+    static EXTRA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXTRA.get_or_init(|| std::env::var("LARP_LC10_EXTRA").as_deref() == Ok("1"))
+}
+pub(crate) struct Lc9Span(&'static str, std::time::Instant);
+impl Lc9Span {
+    #[inline]
+    pub(crate) fn start(label: &'static str) -> Option<Self> {
+        crate::lc10_extra().then(|| Self(label, std::time::Instant::now()))
+    }
+}
+impl Drop for Lc9Span {
+    fn drop(&mut self) {
+        let us = self.1.elapsed().as_micros() as u64;
+        if us >= 40_000 {
+            tracing::info!("LC30 S9 span={} us={} thread={:?}", self.0, us, std::thread::current().id());
+        }
+    }
+}
+
 pub mod regions;
 mod residency;
 pub mod resource;

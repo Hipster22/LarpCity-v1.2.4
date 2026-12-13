@@ -1063,9 +1063,36 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    fn lc10_extra() -> bool {
+        static EXTRA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *EXTRA.get_or_init(|| std::env::var("LARP_LC10_EXTRA").as_deref() == Ok("1"))
+    }
+    if !lc10_extra() {
+        larp_hle::reflex::tick_begin();
+        let result = original(state);
+        larp_hle::reflex::tick_end();
+        return result;
+    }
+    std::thread_local! {
+        static LC9_END: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let entry = std::time::Instant::now();
+    let prev = LC9_END.with(|c| c.take());
     larp_hle::reflex::tick_begin();
+    let start = std::time::Instant::now();
     let result = original(state);
+    let done = std::time::Instant::now();
     larp_hle::reflex::tick_end();
+    let end = std::time::Instant::now();
+    LC9_END.with(|c| c.set(Some(end)));
+    let outside = prev.map_or(0, |t| entry.saturating_duration_since(t).as_micros() as u64);
+    let pre = (start-entry).as_micros() as u64;
+    let body = (done-start).as_micros() as u64;
+    let post = (end-done).as_micros() as u64;
+    if outside + pre + body + post >= 90_000 || prev.is_none() {
+        tracing::info!("LC30 S9 cycle thread={:?} first={} outside_us={} pre_us={} body_us={} post_us={}",
+            std::thread::current().id(),prev.is_none(),outside,pre,body,post);
+    }
     result
 }
 

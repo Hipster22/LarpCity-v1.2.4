@@ -255,6 +255,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
 /// thread's allocators: the lease it holds until its recording is done
 /// with. The list's earlier submission need not have finished.
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
+    let _lc9 = crate::Lc9Span::start("allocator_open");
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
     open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)

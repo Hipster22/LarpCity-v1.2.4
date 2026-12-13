@@ -395,7 +395,7 @@ mod lc30_submit {
         let subs=std::mem::take(&mut *SUB.lock().unwrap_or_else(|e|e.into_inner()));
         let count=std::mem::take(&mut *COUNT.lock().unwrap_or_else(|e|e.into_inner()));
         let (fast,hits)=super::copy_stream::lc6_stats();
-        tracing::info!("LC30 S8 frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={} index={}",frames,t.calls,t.ns,t.slow,subs,count,fast,hits,indexed());
+        tracing::info!("LC30 S10{} frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={} index={}",if crate::lc10_extra() {"B"} else {"A"},frames,t.calls,t.ns,t.slow,subs,count,fast,hits,indexed());
     }
 }
 
@@ -6353,6 +6353,7 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    let _lc9 = crate::Lc9Span::start("relay_wait");
     let mut line = line();
     if done(&line) {
         return;
@@ -13279,6 +13280,7 @@ fn wait_long(event: HANDLE, what: &str) {
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
+    let _lc9 = crate::Lc9Span::start(what);
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
     {
@@ -14926,6 +14928,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let _lc9 = crate::Lc9Span::start("host_present");
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -15158,7 +15161,10 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let lc9_dxgi = crate::Lc9Span::start("dxgi_present");
+                let lc9_hr = p.swap_chain.Present(0, present_flags());
+                drop(lc9_dxgi);
+                presented(lc9_hr);
                 if streamline {
                     crate::slfg::after_present();
                 }

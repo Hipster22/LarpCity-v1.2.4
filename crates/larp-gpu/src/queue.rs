@@ -384,6 +384,7 @@ fn drain_held(all: bool) {
 }
 
 fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+    let _lc9 = crate::Lc9Span::start("drain_held");
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -1172,6 +1173,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    let _lc9 = crate::Lc9Span::start("title_present");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]
