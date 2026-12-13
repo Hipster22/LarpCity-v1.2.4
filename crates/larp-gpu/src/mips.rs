@@ -1811,7 +1811,16 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    let start8 = std::time::Instant::now();
+    let (wait,trim) = with_mips(|m| {
+        let wait = start8.elapsed().as_micros() as u64;
+        let at = std::time::Instant::now();
+        m.store.trim();
+        (wait,at.elapsed().as_micros() as u64)
+    });
+    if wait + trim >= 20_000 {
+        tracing::info!("LC30 S8 mip_lock_init_us={} trim_us={}",wait,trim);
+    }
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

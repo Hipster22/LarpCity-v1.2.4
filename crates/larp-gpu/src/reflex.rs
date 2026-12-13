@@ -385,6 +385,13 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+        static LC8_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static LC8_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let lc8_at = 1 + LC8_BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+        let lc8_last = LC8_LAST.fetch_max(lc8_at, std::sync::atomic::Ordering::Relaxed);
+        if lc8_last != 0 && lc8_at.saturating_sub(lc8_last) >= 100_000 {
+            tracing::info!("LC30 S8 tick_gap_us={}", lc8_at - lc8_last);
+        }
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {

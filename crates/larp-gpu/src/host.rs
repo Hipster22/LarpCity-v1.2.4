@@ -395,7 +395,7 @@ mod lc30_submit {
         let subs=std::mem::take(&mut *SUB.lock().unwrap_or_else(|e|e.into_inner()));
         let count=std::mem::take(&mut *COUNT.lock().unwrap_or_else(|e|e.into_inner()));
         let (fast,hits)=super::copy_stream::lc6_stats();
-        tracing::info!("LC30 S7 frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={} index={}",frames,t.calls,t.ns,t.slow,subs,count,fast,hits,indexed());
+        tracing::info!("LC30 S8 frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={} index={}",frames,t.calls,t.ns,t.slow,subs,count,fast,hits,indexed());
     }
 }
 
@@ -7920,7 +7920,10 @@ impl Host {
         // The kept textures' look at the card's memory, once a submission.
         let mip_start=lc30_submit::sub(13);
         crate::mips::submission();
+        let lc8_take = std::time::Instant::now();
         let ops = crate::mips::take();
+        let us8 = lc8_take.elapsed().as_micros() as u64;
+        if us8 >= 20_000 { tracing::info!("LC30 S8 mip_take_us={}",us8); }
         drop(mip_start);
         if ops.is_empty() {
             return;
@@ -13864,6 +13867,8 @@ impl Meter {
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
+            let gap8 = (now - before).as_micros() as u64;
+            if gap8 >= 100_000 { tracing::info!("LC30 S8 present_gap_us={}",gap8); }
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
         #[cfg(feature = "diagnostics")]

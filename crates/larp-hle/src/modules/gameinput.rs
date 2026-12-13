@@ -928,6 +928,14 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
+        static LC8_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static LC8_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let lc8_at = 1 + LC8_BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+        let lc8_last = LC8_LAST.fetch_max(lc8_at, std::sync::atomic::Ordering::Relaxed);
+        if lc8_last != 0 && lc8_at.saturating_sub(lc8_last) >= 100_000 {
+            tracing::info!("LC30 S8 poll_gap_us={}", lc8_at - lc8_last);
+        }
+        let lc8_poll = Instant::now();
         let (pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
@@ -951,10 +959,19 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let lc8_menu = menu_input(&pads, &keys);
+        let lc8_hold = !lc8_menu && larp_gpu::pipeline::holding_input();
+        let blocked = lc8_menu || lc8_hold;
+        static LC8_REASON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let reason = if lc8_menu { 1 } else if lc8_hold { 2 } else { 0 };
+        if LC8_REASON.swap(reason, std::sync::atomic::Ordering::Relaxed) != reason {
+            tracing::info!("LC30 S8 block_reason={} menu={} pipeline_checked_hold={}",reason,lc8_menu,lc8_hold);
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
+        let us = lc8_poll.elapsed().as_micros() as u64;
+        if us >= 30_000 { tracing::info!("LC30 S8 poll_duration_us={}",us); }
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -1156,6 +1173,13 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
+        static LC8_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static LC8_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let lc8_at = 1 + LC8_BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+        let lc8_last = LC8_LAST.fetch_max(lc8_at, std::sync::atomic::Ordering::Relaxed);
+        if lc8_last != 0 && lc8_at.saturating_sub(lc8_last) >= 100_000 {
+            tracing::info!("LC30 S8 reading_gap_us={}", lc8_at - lc8_last);
+        }
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
