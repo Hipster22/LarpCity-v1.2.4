@@ -365,9 +365,13 @@ mod lc30_submit {
             if elapsed>t.peak { t.peak=elapsed; t.slow=self.ns; }
         }
     }
-    const S: usize = 16;
+    const S: usize = 20;
+    pub(super) fn indexed() -> bool {
+        static MODE: OnceLock<bool> = OnceLock::new();
+        *MODE.get_or_init(|| std::env::var_os("LARP_S7_INDEX").is_some_and(|v| v == "1"))
+    }
     static SUB: Mutex<[u64; S]> = Mutex::new([0; S]);
-    static COUNT: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    static COUNT: Mutex<[u64; 6]> = Mutex::new([0; 6]);
     pub(crate) fn on() -> bool { enabled() }
     /// An inclusive span inside a submission: nested spans overlap, so their
     /// sums are not to be added together.
@@ -391,7 +395,7 @@ mod lc30_submit {
         let subs=std::mem::take(&mut *SUB.lock().unwrap_or_else(|e|e.into_inner()));
         let count=std::mem::take(&mut *COUNT.lock().unwrap_or_else(|e|e.into_inner()));
         let (fast,hits)=super::copy_stream::lc6_stats();
-        tracing::info!("LC30 S6 frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={}",frames,t.calls,t.ns,t.slow,subs,count,fast,hits);
+        tracing::info!("LC30 S7 frames={} calls={} sum_ns={:?} slow_ns={:?} sub_ns={:?} count={:?} fast={} hits={} index={}",frames,t.calls,t.ns,t.slow,subs,count,fast,hits,indexed());
     }
 }
 
@@ -7928,13 +7932,23 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(index: &mut Option<std::collections::HashMap<usize, usize>>, seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(map) = index.as_ref() {
+                if let Some(&i) = map.get(&key) { return Some(i); }
+            } else if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
+            // seen owns each Arc until all lookups are finished. Indices never move.
+            if let Some(map) = index.as_mut() {
+                map.insert(key, seen.len()-1);
+            } else if seen.len() == 32 && lc30_submit::indexed() {
+                *index = Some(seen.iter().enumerate().map(|(i,s)|
+                    (std::sync::Arc::as_ptr(&s.hosted) as usize, i)).collect());
+            }
             Some(seen.len() - 1)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
@@ -7950,6 +7964,8 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         drop(mip_list);
+        let record7 = lc30_submit::sub(16);
+        let mut index = None;
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
@@ -7963,7 +7979,7 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut index, &mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -7983,7 +7999,7 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut index, &mut seen, from), find(&mut index, &mut seen, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -8006,7 +8022,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut index, &mut seen, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -8018,6 +8034,8 @@ impl Host {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                drop(record7);
+                let _queue7 = lc30_submit::sub(17);
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -8030,6 +8048,11 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        lc30_submit::counted(3, ops.len() as u64);
+        lc30_submit::counted(4, u64::from(seen.len() >= 32));
+        lc30_submit::counted(5, u64::from(index.is_some()));
+        let post7 = lc30_submit::sub(18);
+        drop(index);
         for s in &seen {
             s.hosted.drained();
         }
@@ -8051,6 +8074,8 @@ impl Host {
         }
         drop(seen);
         drop(ops);
+        drop(post7);
+        let _slots7 = lc30_submit::sub(19);
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
